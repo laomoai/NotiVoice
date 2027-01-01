@@ -6,6 +6,35 @@ NotiVoice 是一款自托管通知与语音播报工具。将不同应用、自�
 
 [下载最新版本](https://github.com/laomoai/NotiVoice/releases/latest) · [安装与运维](server/README.md) · [更新日志](CHANGELOG.md) · [MIT License](LICENSE)
 
+## 界面预览（V2.2.0）
+
+以下为实际界面截图，使用虚构演示数据，不含真实账号或通知。
+
+**Web · 最新通知**
+
+![Web 最新通知](docs/screenshots/web-inbox.png)
+
+**macOS · 菜单栏通知与语音播放**
+
+<p align="center"><img src="docs/screenshots/mac-menu-light.png" alt="Mac 浅色菜单栏" width="350"> <img src="docs/screenshots/mac-menu-dark.png" alt="Mac 深色菜单栏" width="350"></p>
+
+<details>
+<summary>查看更多 Web 功能截图：规则库、统一音色和接入文档</summary>
+
+**规则库**
+
+![Web 规则库](docs/screenshots/web-rules.png)
+
+**统一音色目录**
+
+![Web 音色目录](docs/screenshots/web-voices.png)
+
+**使用文档**
+
+![Web 使用文档](docs/screenshots/web-usage.png)
+
+</details>
+
 ## 核心功能
 
 | 功能 | 说明 |
