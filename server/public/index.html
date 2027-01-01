@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>NotiVoice · 最新通知</title>
+  <link rel="stylesheet" href="/style.css" />
+  <script type="module" src="/app.js"></script>
+  <body>
+    <header class="app-shell-nav">
+      <strong
+        ><svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true">
+          <rect width="32" height="32" rx="9" fill="#106aff" />
+          <path
+            d="M6 14v4m4-8v12m4-15v18m4-14v10m4-9v8m4-6v4"
+            stroke="white"
+            stroke-width="2"
+            stroke-linecap="round"
+          />
+          <circle cx="24" cy="7" r="2" fill="#ffca51" /></svg
+        >NotiVoice</strong
+      >
+      <nav hidden aria-label="主导航">
+        <button id="inbox" data-short="最新" aria-label="最新通知">最新通知</button>
+        <button id="brief" data-short="简报" aria-label="智能简报">智能简报</button>
+        <button id="connections" data-short="连接" aria-label="我的连接">我的连接</button>
+        <button id="devices" data-short="设备" aria-label="我的设备">我的设备</button>
+        <button id="rules" data-short="规则" aria-label="规则库">规则库</button>
+        <button id="settings" data-short="设置" aria-label="设置">设置</button>
+        <button id="usage" data-short="文档" aria-label="使用文档">使用文档</button>
+      </nav>
+      <small id="webVersion" hidden aria-label="Web运行版本"></small>
+      <button hidden id="logout">退出登录</button>
+    </header>
+    <main>
+      <form id="login" hidden method="post">
+        <h1>登录 NotiVoice</h1>
+        <p class="intro">查看通知，连接你的 Mac，让重要提醒及时播报。</p>
+        <label>邮箱<input name="email" type="email" autocomplete="username" autocapitalize="none" required /></label>
+        <label id="confirmEmail" hidden>再次输入邮箱<input name="confirmEmail" type="email" autocomplete="off" autocapitalize="none" disabled /></label>
+        <label
+          >密码<input
+            name="password"
+            type="password"
+            autocomplete="current-password"
+            required
+        /></label>
+        <p id="loginError" role="alert" hidden></p>
+        <p id="loginNotice" aria-live="polite" hidden></p>
+        <button type="submit" class="primary">登录</button>
+        <a id="google" href="/auth/google" hidden>使用 Google 登录</a>
+      </form>
+      <section hidden id="workspace">
+        <div class="row">
+          <h1></h1>
+          <button class="primary" id="add">＋ 连接应用</button>
+        </div>
+        <div id="list"></div>
+      </section>
+    </main>
+    <dialog id="connectionDialog" aria-labelledby="heading" closedby="closerequest">
+      <form id="editor">
+        <header class="connection-header">
+          <div><small>我的连接</small><h2 id="heading">连接应用</h2></div>
+          <button type="button" id="close" aria-label="关闭">✕</button>
+        </header>
+        <div class="connection-tabs" role="tablist" aria-label="连接设置">
+          <button type="button" id="ct-basic" role="tab" aria-selected="true" aria-controls="cp-basic" data-tab="basic">基础信息</button>
+          <button type="button" id="ct-processing" role="tab" aria-selected="false" aria-controls="cp-processing" tabindex="-1" data-tab="processing">内容处理</button>
+          <button type="button" id="ct-test" role="tab" aria-selected="false" aria-controls="cp-test" tabindex="-1" data-tab="test">测试与预览</button>
+        </div>
+        <div id="connectionBody" class="connection-body">
+          <section id="cp-basic" role="tabpanel" aria-labelledby="ct-basic">
+            <input type="hidden" name="kind" value="webhook" />
+            <div class="connection-type-badge" id="connectionKindLabel">Webhook</div>
+            <small id="hint"></small>
+            <label>应用名称<input name="name" required maxlength="40" placeholder="例如 工作提醒" /></label>
+            <label class="check-card"><input type="checkbox" name="enabled" /> 接收通知</label>
+            <label>播报前缀<input name="prefix" maxlength="100" placeholder="留空时直接播报正文" /></label>
+            <label class="check-card"><input type="checkbox" name="muted" /> 仅记录，不自动播报</label>
+            <details id="address" hidden class="connection-address">
+              <summary>接入地址与凭据</summary>
+              <div class="address-content">
+                <label for="receiver">专属 Webhook 地址</label>
+                <div class="row"><input id="receiver" readonly autocomplete="off" /><button type="button" id="copy">复制地址</button></div>
+                <button type="button" id="revealAddress" hidden aria-pressed="false">显示地址</button>
+                <div class="row" id="credential" hidden>
+                  <input type="password" readonly aria-label="MCP 访问令牌" autocomplete="off" /><button type="button" id="copyKey">复制令牌</button>
+                </div>
+                <p id="addressHint" class="small-note"></p>
+                <div id="webhookExample" class="curl-example" hidden>
+                  <h3>curl 使用示例 · Webhook</h3>
+                  <p class="small-note">先复制上方专属地址，替换示例中的占位符（不要公开凭据）。</p>
+                  <pre id="webhookCurl">curl -X POST '&lt;专属 Webhook 地址&gt;' \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Webhook 测试通知","external_id":"nv-test-001","voice":1}'</pre>
+                  <button type="button" id="copyWebhookCurl">复制 curl 示例</button>
+                  <p class="small-note">新事件用新 <code>external_id</code>；重试沿用原编号，不重复播报。</p>
+                </div>
+                <div id="mcpExamples" class="curl-example" hidden>
+                  <h3>curl 使用示例 · MCP</h3>
+                  <p class="small-note">复制服务地址和令牌，分别替换占位符（不要公开令牌）。</p>
+                  <details id="mcpListDetails" class="curl-query">
+                    <summary>1. 查询工具（不会播报）</summary>
+                    <pre id="mcpListCurl">curl -X POST '&lt;MCP 服务地址&gt;' \
+  -H 'Authorization: Bearer &lt;MCP 访问令牌&gt;' \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'</pre>
+                  </details>
+                  <button type="button" id="copyMcpListCurl">复制查询示例</button>
+                  <small>2. 发送通知（可能在 Mac 播报）</small>
+                  <pre id="mcpNotifyCurl">curl -X POST '&lt;MCP 服务地址&gt;' \
+  -H 'Authorization: Bearer &lt;MCP 访问令牌&gt;' \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"notify","arguments":{"text":"MCP 测试通知","event_id":"nv-test-001","voice":1}}}'</pre>
+                  <button type="button" id="copyMcpNotifyCurl">复制发送示例</button>
+                  <p class="small-note">新事件用新 <code>event_id</code>；重试沿用原编号。JSON-RPC 的 <code>id</code> 不负责通知去重。</p>
+                </div>
+                <p id="connectionVoiceHint" class="small-note" hidden>正在读取可用音色目录。</p>
+                <button type="button" id="openUsageDoc" class="usage-doc-link">查看完整使用文档 →</button>
+                <button type="button" id="rotate">更换地址</button>
+              </div>
+            </details>
+          </section>
+          <section id="cp-processing" role="tabpanel" aria-labelledby="ct-processing" hidden>
+            <h3>内容处理</h3>
+            <p class="small-note">默认保留原始通知，只在你选择规则或允许 AI 时处理。</p>
+            <label>播报规则集<select name="rule_set_id"></select></label>
+            <small id="ruleSelectionHint"></small>
+            <div class="connection-advanced">
+              <h3>AI 处理</h3>
+              <label id="aiOption" class="check-card"><input type="checkbox" name="use_ai" /> 未匹配规则时允许 AI 兜底改写本条通知</label>
+              <small id="aiHint"></small>
+              <label id="prompt" hidden>播报偏好<textarea name="instruction" maxlength="300" placeholder="简短自然，保留重要数字"></textarea></label>
+            </div>
+          </section>
+          <section id="cp-test" role="tabpanel" aria-labelledby="ct-test" hidden>
+            <h3>试一条通知</h3>
+            <p class="small-note">本地预览不会发送通知、写入最新通知或播放声音。</p>
+            <div class="connection-preview-grid">
+              <div>
+                <label>原始通知输入<textarea name="sample" rows="5" maxlength="4096" placeholder="粘贴任意通知的纯文本或 JSON" aria-describedby="sampleHint"></textarea></label>
+                <small id="sampleHint"></small>
+              </div>
+              <div class="preview connection-preview">
+                <b class="preview-label">处理后播报预览</b>
+                <output aria-live="polite"></output>
+                <small id="matchedRuleHint"></small>
+                <small id="deliveryHint"></small>
+                <button id="remote" type="button" hidden>用 AI 预览</button>
+              </div>
+            </div>
+            <div class="connection-advanced" id="realSendSection">
+              <h3>真实发送</h3>
+              <small id="sendHint">仅已保存、启用的 Webhook 连接可从这里发送测试通知。发送前另行确认。</small>
+              <button type="button" id="send" hidden>发送测试通知</button>
+            </div>
+          </section>
+        </div>
+        <footer class="connection-footer">
+          <small id="connectionDirty" aria-live="polite"></small>
+          <div class="connection-footer-buttons"><button type="button" id="cancel">取消</button><button class="primary" id="save">保存</button></div>
+        </footer>
+      </form>
+    </dialog>
+    <dialog id="confirmDialog" aria-labelledby="confirmTitle" aria-describedby="confirmMessage">
+      <h2 id="confirmTitle">请确认操作</h2>
+      <p id="confirmMessage"></p>
+      <footer>
+        <button type="button" id="confirmCancel" autofocus>取消</button>
+        <button type="button" id="confirmYes" class="primary">确认</button>
+      </footer>
+    </dialog>
+    <div role="status" hidden aria-live="polite" aria-atomic="true"></div>
+  </body>
+</html>

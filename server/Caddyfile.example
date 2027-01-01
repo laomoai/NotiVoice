@@ -1,0 +1,10 @@
+# Add only this virtual host to your existing HTTPS reverse proxy.
+notify.example.org {
+    request_body {
+        max_size 64KB
+    }
+    # MCP is disabled on the public example until explicitly published and tested.
+    @notPublished path /mcp /api/inbound/resend
+    respond @notPublished 404
+    reverse_proxy 127.0.0.1:3418
+}

@@ -1,0 +1,112 @@
+<table class="DataTable HolidayTable">
+
+            <caption>2027 Holiday Schedule</caption>
+            <thead>
+                <tr>
+                    <th scope="col">Date</th>
+                    <th scope="col">Holiday</th>
+                </tr>
+            </thead>
+            <tbody>
+                    <tr>
+                        <td>Friday, January 01 </td>
+                        <td>New Year’s Day</td>
+                    </tr>
+                    <tr>
+                        <td>Monday, January 18 </td>
+                        <td>Birthday of Martin Luther King, Jr.</td>
+                    </tr>
+                    <tr>
+                        <td>Monday, February 15 <span class="Footnote">*</span></td>
+                        <td>Washington’s Birthday</td>
+                    </tr>
+                    <tr>
+                        <td>Monday, May 31 </td>
+                        <td>Memorial Day</td>
+                    </tr>
+                    <tr>
+                        <td>Friday, June 18 <span class="Footnote">**</span></td>
+                        <td>Juneteenth National Independence Day</td>
+                    </tr>
+                    <tr>
+                        <td>Monday, July 05 <span class="Footnote">**</span></td>
+                        <td>Independence Day</td>
+                    </tr>
+                    <tr>
+                        <td>Monday, September 06 </td>
+                        <td>Labor Day</td>
+                    </tr>
+                    <tr>
+                        <td>Monday, October 11 </td>
+                        <td>Columbus Day</td>
+                    </tr>
+                    <tr>
+                        <td>Thursday, November 11 </td>
+                        <td>Veterans Day</td>
+                    </tr>
+                    <tr>
+                        <td>Thursday, November 25 </td>
+                        <td>Thanksgiving Day</td>
+                    </tr>
+                    <tr>
+                        <td>Friday, December 24 <span class="Footnote">**</span></td>
+                        <td>Christmas Day</td>
+                    </tr>
+            </tbody>
+        </table>
+<table class="DataTable HolidayTable">
+
+            <caption>2028 Holiday Schedule</caption>
+            <thead>
+                <tr>
+                    <th scope="col">Date</th>
+                    <th scope="col">Holiday</th>
+                </tr>
+            </thead>
+            <tbody>
+                    <tr>
+                        <td>Friday, December 31 <span class="Footnote">*</span></td>
+                        <td>New Year’s Day</td>
+                    </tr>
+                    <tr>
+                        <td>Monday, January 17 </td>
+                        <td>Birthday of Martin Luther King, Jr.</td>
+                    </tr>
+                    <tr>
+                        <td>Monday, February 21 <span class="Footnote">**</span></td>
+                        <td>Washington’s Birthday</td>
+                    </tr>
+                    <tr>
+                        <td>Monday, May 29 </td>
+                        <td>Memorial Day</td>
+                    </tr>
+                    <tr>
+                        <td>Monday, June 19 </td>
+                        <td>Juneteenth National Independence Day</td>
+                    </tr>
+                    <tr>
+                        <td>Tuesday, July 04 </td>
+                        <td>Independence Day</td>
+                    </tr>
+                    <tr>
+                        <td>Monday, September 04 </td>
+                        <td>Labor Day</td>
+                    </tr>
+                    <tr>
+                        <td>Monday, October 09 </td>
+                        <td>Columbus Day</td>
+                    </tr>
+                    <tr>
+                        <td>Friday, November 10 <span class="Footnote">*</span></td>
+                        <td>Veterans Day</td>
+                    </tr>
+                    <tr>
+                        <td>Thursday, November 23 </td>
+                        <td>Thanksgiving Day</td>
+                    </tr>
+                    <tr>
+                        <td>Monday, December 25 </td>
+                        <td>Christmas Day</td>
+                    </tr>
+            </tbody>
+        </table>

@@ -1,0 +1,40 @@
+services:
+  notivoice:
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    environment:
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://127.0.0.1:3418}
+      OWNER_EMAIL: ${OWNER_EMAIL:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      WEB_PASSWORD: ${WEB_PASSWORD:?Set WEB_PASSWORD}
+      API_TOKEN: ${API_TOKEN:?Set API_TOKEN}
+      WEBHOOK_TOKEN: ${WEBHOOK_TOKEN:-}
+      OPENMARKET_APP_ID: ${OPENMARKET_APP_ID:-}
+      MODEL_STORAGE_KEY: ${MODEL_STORAGE_KEY:-}
+      RETENTION_DAYS: ${RETENTION_DAYS:-0}
+      AI_URL: ${AI_URL:-}
+      AI_KEY: ${AI_KEY:-}
+      AI_MODEL: ${AI_MODEL:-}
+      PUBLIC_MCP_ENABLED: ${PUBLIC_MCP_ENABLED:-0}
+      PUBLIC_MCP_VERIFIED: ${PUBLIC_MCP_VERIFIED:-0}
+    ports:
+      - "127.0.0.1:${LOCAL_PORT:-3418}:3418"
+    volumes:
+      - notifications:/data
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "node", "server/health.mjs"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+volumes:
+  notifications:

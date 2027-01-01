@@ -1,0 +1,170 @@
+"""Real Chromium rule library on a loopback-only synthetic NV service.
+All data writes are on fixture :memory: DB. No actual notification send or external request."""
+import json,os,socket,subprocess,sys
+from pathlib import Path
+from urllib.parse import urlsplit
+from playwright.sync_api import sync_playwright,expect
+here=Path(__file__).resolve().parent
+out=Path(sys.argv[1]).resolve();out.mkdir(parents=True,exist_ok=True)
+results=[]
+def check(label,condition=True):
+    assert condition,label
+    results.append(label)
+with sync_playwright() as p:
+  browser=p.chromium.launch(executable_path=os.getenv('NV_CHROMIUM_PATH') or None,headless=True,args=['--disable-background-networking','--no-proxy-server'])
+  for label,viewport in [('desktop',{'width':1440,'height':900}),('narrow',{'width':390,'height':844})]:
+    with socket.socket() as sock:
+      sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+    origin=f'http://127.0.0.1:{port}'
+    service=subprocess.Popen(['node',str(here/'web-ui-fixture.mjs'),str(port)],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
+    assert service.stdout.readline().strip()=='ready'
+    try:
+      ctx=browser.new_context(viewport=viewport,service_workers='block')
+      assert ctx.request.post(origin+'/web/login',data={'email':'owner@example.invalid','password':'synthetic-password-fixture-only'},headers={'Origin':origin}).status==200
+      external=[];native=[];errors=[];writes=[]
+      def route(r):
+        parsed=urlsplit(r.request.url)
+        if parsed.netloc!=urlsplit(origin).netloc:
+          external.append(parsed.scheme);return r.abort()
+        if parsed.path.startswith('/h/') or parsed.path=='/mcp':
+          raise AssertionError('browser must not send notifications')
+        if r.request.method=='POST' and parsed.path in ('/web/rules','/web/apps'):
+          writes.append(parsed.path)
+        return r.continue_()
+      ctx.route('**/*',route)
+      page=ctx.new_page()
+      page.on('dialog',lambda d:(native.append(d.type),d.dismiss()))
+      page.on('pageerror',lambda e:errors.append(str(e)))
+      page.goto(origin+'/')
+      expect(page.locator('#workspace')).to_be_visible()
+      def ck(name,v=True):check(label+'/'+name,v)
+      def state():return ctx.request.get(origin+'/web/state').json()
+      def setstate(id):return next(s for s in state()['rules'] if s['id']==id)
+      def showrules():
+        page.locator('#rules').click()
+        expect(page.get_by_text('播报规则库',exact=True)).to_be_visible()
+      def card(name):return page.locator('.rule-card').filter(has_text=name)
+      def preview(c,value,expected):
+        c.locator('.rule-preview textarea').fill(value)
+        c.get_by_role('button',name='测试这套规则').click()
+        expect(c.locator('output')).to_contain_text(expected)
+      def confirm(accept=True):
+        expect(page.locator('#confirmDialog')).to_be_visible()
+        expect(page.locator('#confirmYes')).to_have_text('确认保存规则')
+        ck('cancel-default focus',page.evaluate("document.activeElement.id")=='confirmCancel')
+        if accept:page.locator('#confirmYes').click()
+        else:page.keyboard.press('Escape')
+        expect(page.locator('#confirmDialog')).not_to_be_visible()
+      showrules()
+      expect(page.locator('.rule-card')).to_have_count(3)
+      page.screenshot(path=str(out/f'{label}-rule-library.png'))
+      c=card('行情结构 · 英文固定提醒')
+      c.locator('summary').click()
+      expect(c.locator('.rule-row')).to_have_count(6)
+      preview(c,'PRICE exited channel [-2.5, 3] (at 4)','价格离开-2.5至3区间，当前4。')
+      ck('unchanged built-in 6 rules')
+      c.get_by_label('启用整套规则').uncheck()
+      c.get_by_role('button',name='保存规则集').click();confirm(False)
+      ck('cancelled rule config no mutation',setstate('market-v1')['enabled'] is True and len(writes)==0)
+      c.get_by_role('button',name='保存规则集').click();confirm()
+      expect(page.locator('[role=status]')).to_contain_text('规则集已保存')
+      ck('disabled set persisted',not setstate('market-v1')['enabled'] and setstate('market-v1')['revision']==2)
+      c=card('行情结构 · 英文固定提醒');c.locator('summary').click()
+      preview(c,'Price crossed above 2 (at 3)','未匹配 · 原文')
+      c.get_by_label('启用整套规则').check()
+      c.get_by_role('button',name='保存规则集').click();confirm()
+      expect(page.locator('[role=status]')).to_contain_text('规则集已保存')
+      ck('re-enabled built-in persisted',setstate('market-v1')['revision']==3 and setstate('market-v1')['enabled'])
+      page.get_by_role('button',name='＋ 新建规则集').click()
+      c=card('新建规则集')
+      c.get_by_label('规则集名称').fill('浏览器自定义')
+      r=c.locator('.rule-row').first
+      r.get_by_label('规则名称').fill('监控中断')
+      r.get_by_label('匹配模板').fill('Monitor {service:word} is down')
+      r.get_by_label('中文输出模板').fill('监控不可用。')
+      preview(c,'Monitor CACHE is down','必须按原顺序')
+      r.get_by_label('中文输出模板').fill('监控{service}不可用。')
+      preview(c,'Monitor CACHE is down','匹配 · 监控中断：监控CACHE不可用。')
+      preview(c,'Monitor CACHE maybe down','未匹配 · 原文')
+      c.get_by_role('button',name='＋ 新增一条规则').click()
+      r2=c.locator('.rule-row').nth(1)
+      r2.get_by_label('规则名称').fill('冲突规则')
+      r2.get_by_label('匹配模板').fill('Monitor {service:word} is down')
+      r2.get_by_label('中文输出模板').fill('监控{service}已恢复。')
+      preview(c,'Monitor CACHE is down','冲突 · 原文')
+      r2.get_by_label('启用规则').uncheck()
+      preview(c,'Monitor CACHE is down','匹配 · 监控中断：监控CACHE不可用。')
+      # Scroll the working preview and screenshot desktop/narrow.
+      c.locator('output').scroll_into_view_if_needed()
+      expect(page.locator('div[role=status]')).not_to_be_visible()
+      page.screenshot(path=str(out/f'{label}-rule-edit-preview.png'))
+      ck('rule page fits viewport',page.evaluate('document.documentElement.scrollWidth<=innerWidth'))
+      c.get_by_role('button',name='创建规则集').click()
+      expect(page.locator('[role=status]')).to_contain_text('规则集已创建')
+      created=next(x for x in state()['rules'] if x['name']=='浏览器自定义')
+      ck('new set persisted with enabled flags',created['revision']==1 and len(created['rules'])==2 and not created['rules'][1]['enabled'])
+      page.locator('#connections').click();page.locator('#add').click()
+      page.locator('[name=name]').fill('浏览器测试连接')
+      page.locator('[name=prefix]').fill('提醒')
+      page.locator('[name=rule_set_id]').select_option(created['id'])
+      sample=page.locator('[name=sample]')
+      sample.fill('{"text":"Monitor CACHE is down"}')
+      expect(page.locator('#connectionDialog output')).to_contain_text('提醒，监控CACHE不可用。')
+      expect(page.locator('#matchedRuleHint')).to_contain_text('浏览器自定义 / 监控中断')
+      page.locator('#connectionDialog output').scroll_into_view_if_needed()
+      page.screenshot(path=str(out/f'{label}-connection-preview.png'))
+      ck('connection editor fits viewport',page.evaluate('document.querySelector("#connectionDialog").scrollWidth<=document.querySelector("#connectionDialog").clientWidth'))
+      page.locator('#save').click()
+      expect(page.locator('[role=status]')).to_contain_text('已生成')
+      actual=next(a for a in state()['apps'] if a['name']=='浏览器测试连接')
+      ck('connection choice stored',actual['rule_set_id']==created['id'] and actual['translate']==1)
+      page.locator('#close').click();page.get_by_role('button',name='管理',exact=True).click()
+      expect(page.locator('[name=rule_set_id]')).to_have_value(created['id'])
+      sample.fill('Monitor CACHE is down')
+      expect(page.locator('#matchedRuleHint')).to_contain_text('浏览器自定义')
+      page.locator('[name=rule_set_id]').select_option('')
+      expect(page.locator('#connectionDialog output')).to_contain_text('提醒，Monitor CACHE is down')
+      page.locator('#close').click()
+      ck('unsaved selection discarded',next(a for a in state()['apps'] if a['id']==actual['id'])['rule_set_id']==created['id'])
+      page.locator('#add').click()
+      page.locator('[name=prefix]').fill('提醒')
+      page.locator('[name=kind]').select_option('mcp')
+      page.locator('[name=rule_set_id]').select_option(created['id'])
+      sample.fill('{"text":"Monitor CACHE is down"}')
+      expect(page.locator('#connectionDialog output')).to_contain_text('提醒，监控CACHE不可用。')
+      page.locator('[name=kind]').select_option('email')
+      sample.fill('{"text":"Monitor CACHE is down"}')
+      expect(page.locator('#connectionDialog output')).to_contain_text('提醒，监控CACHE不可用。')
+      page.locator('#close').click()
+      ck('MCP and email connection previews use selected rule')
+      showrules()
+      c=card('浏览器自定义');c.locator('summary').click()
+      r=c.locator('.rule-row').first
+      r.get_by_label('中文输出模板').fill('监控{service}故障。')
+      # Second browser/API session updates the exact revision first: stale UI must refuse.
+      other={k:created[k] for k in ('id','revision','name','enabled','rules')}
+      response=ctx.request.post(origin+'/web/rules',data={**other,'enabled':False},headers={'Origin':origin})
+      assert response.status==200
+      c.get_by_role('button',name='保存规则集').click();confirm()
+      expect(page.locator('[role=status]')).to_contain_text('已在其他页面更新')
+      ck('stale rule revision rejected',setstate(created['id'])['revision']==2 and not setstate(created['id'])['enabled'])
+      showrules()
+      c=card('浏览器自定义');expect(c.locator('summary')).to_contain_text('停用')
+      page.locator('#connections').click();page.get_by_role('button',name='管理',exact=True).click()
+      expect(page.locator('[name=rule_set_id]')).to_have_value(created['id'])
+      expect(page.locator('#ruleSelectionHint')).to_contain_text('已停用')
+      sample.fill('Monitor CACHE is down')
+      expect(page.locator('#connectionDialog output')).to_contain_text('提醒，Monitor CACHE is down')
+      page.locator('#close').click()
+      ck('disabling set leaves connection configured, new preview original')
+      ck('no real messages in fixture',state()['messages']==[])
+      ck('no native JS dialogs',not native)
+      ck('no external requests',not external)
+      ck('no page errors',not errors)
+      print(label,'PASS',len(writes),'synthetic browser-only configuration writes')
+      ctx.close()
+    finally:
+      service.terminate();service.wait(timeout=5)
+  browser.close()
+print('PASS',len(results),'explicit browser checks plus Playwright assertions')
+(out/'rules-browser-results.json').write_text(json.dumps(results,ensure_ascii=False,indent=2)+'\n')

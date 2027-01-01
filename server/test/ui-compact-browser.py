@@ -1,0 +1,300 @@
+"""Compact UI browser acceptance, loopback-only fixture and synthetic API contract.
+No real hook/token, provider, email, device, or notification request.
+"""
+import json,os,socket,subprocess,sys,tempfile
+from pathlib import Path
+from urllib.parse import urlsplit
+from playwright.sync_api import sync_playwright,expect
+here=Path(__file__).resolve().parent
+out=Path(sys.argv[1]).resolve();out.mkdir(parents=True,exist_ok=True)
+results=[]
+def ck(name,condition=True):
+    assert condition,name
+    results.append(name)
+def fit(page):
+    return page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+def modalfit(page):
+    return page.evaluate('''() => {
+      const d=document.querySelector('#connectionDialog'),h=d.querySelector('.connection-header'),t=d.querySelector('.connection-tabs'),b=d.querySelector('.connection-body'),f=d.querySelector('.connection-footer')
+      const [dr,hr,tr,br,fr]=[d,h,t,b,f].map(e=>e.getBoundingClientRect())
+      return d.scrollWidth<=d.clientWidth+1 && dr.top>=-1 && dr.bottom<=innerHeight+1 &&
+        hr.top>=dr.top && tr.bottom<=br.top+1 && fr.top>=br.bottom-1 && fr.bottom<=dr.bottom+1 &&
+        f.querySelector('#save').getBoundingClientRect().bottom<=innerHeight+1
+    }''')
+def confirm(page,label,yes=True):
+    d=page.locator('#confirmDialog')
+    expect(d).to_be_visible()
+    expect(page.locator('#confirmYes')).to_have_text(label)
+    ck('confirmation focus cancel',page.evaluate('document.activeElement.id')=='confirmCancel')
+    if yes:page.locator('#confirmYes').click()
+    else:page.keyboard.press('Escape')
+    expect(d).not_to_be_visible()
+def state(ctx,origin):return ctx.request.get(origin+'/web/state').json()
+def tab(page,which):page.locator('#ct-'+which).click();expect(page.locator('#cp-'+which)).to_be_visible()
+def save_rule(page):
+    page.get_by_role('button',name='保存规则集').click();confirm(page,'确认保存规则')
+def rule_test(page,raw,expected):
+    if not page.locator('.rule-preview').evaluate('(e)=>e.open'):page.locator('.rule-preview summary').click()
+    page.locator('.rule-preview textarea').fill(raw)
+    page.get_by_role('button',name='测试这套规则').click()
+    expect(page.locator('.rule-preview output')).to_contain_text(expected)
+def run(browser,label,dimensions):
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+    origin=f'http://127.0.0.1:{port}'
+    combined=(here/'ui-combined-fixture.mjs').exists() and (here.parent/'providers.mjs').exists()
+    db_temp=tempfile.TemporaryDirectory(dir=out) if combined else None
+    cmd=['node',str(here/('ui-combined-fixture.mjs' if combined else 'web-ui-fixture.mjs')),str(port)]
+    if combined:cmd.append(str(Path(db_temp.name)/'fixture.sqlite'))
+    proc=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
+    assert proc.stdout.readline().strip()=='ready'
+    ctx=browser.new_context(viewport=dimensions,service_workers='block')
+    try:
+        assert ctx.request.post(origin+'/web/login',data={'email':'owner@example.invalid','password':'synthetic-password-fixture-only'},headers={'Origin':origin}).status==200
+        if combined:old=next(x for x in state(ctx,origin)['apps'] if x['name']=='旧连接夹具')
+        else:
+            old=ctx.request.post(origin+'/web/apps',data={'kind':'webhook','name':'旧连接夹具','prefix':'提醒','slot':1,'translate':True,'enabled':True,'muted':False,'mail_hint':False,'use_ai':False,'instruction':'','rule_set_id':None},headers={'Origin':origin});assert old.status==200;old=old.json()
+        initial_history=state(ctx,origin)['messages']
+        outside=[];native=[];errors=[];writes=[];modern=[False];model_setting=[None];model_status=['untested'];fail_save=[False];fake_send=[None];fake_posts=[];remote_calls=[];expired=[False]
+        def route(r):
+            path=urlsplit(r.request.url).path
+            if urlsplit(r.request.url).netloc!=urlsplit(origin).netloc:
+                outside.append(path);return r.abort()
+            if path=='/mcp':raise AssertionError('no MCP RPC is allowed in UI tests')
+            if path.startswith('/h/'):
+                if not fake_send[0]:raise AssertionError('unexpected webhook request in UI test')
+                fake_posts.append(r.request.post_data)
+                if fake_send[0]=='html':return r.fulfill(status=200,content_type='text/html',body='<html>test mock only</html>')
+                if fake_send[0]=='bad':return r.fulfill(status=201,json={'ok':True,'id':'synthetic-id','seq':True})
+                return r.fulfill(status=201,json={'ok':True,'id':'synthetic-id','seq':1})
+            if path=='/web/preview' and r.request.method=='POST':
+                if expired[0]:return r.fulfill(status=401,json={'error':'login_required'})
+                if r.request.post_data_json.get('remote'):remote_calls.append(r.request.post_data_json)
+            if r.request.method=='POST' and path in ('/web/apps','/web/rules','/web/model','/web/model-test','/web/rotate'):
+                data=r.request.post_data_json;writes.append((path,{**data,'key':'[synthetic-present]'} if 'key'in data else data))
+                if path=='/web/apps' and fail_save[0]:
+                    fail_save[0]=False;return r.fulfill(status=500,json={'error':'fixture_failure'})
+                if modern[0] and path=='/web/model':
+                    model_setting[0]=data;model_status[0]='untested';return r.fulfill(json={'ok':True})
+                if modern[0] and path=='/web/model-test':
+                    model_status[0]='failed';return r.fulfill(json={'configured':True,'test_status':'failed','checked_at':'2026-12-31T00:00:00Z'})
+            if modern[0] and path=='/web/state':
+                response=r.fetch();data=response.json()
+                if model_setting[0]:
+                    data['ai']={'model':model_setting[0]['model'],'host':'api.deepseek.example.invalid'}
+                data['modelSettings']={'editable':True,'host':'api.openai.example.invalid','provider_id':model_setting[0]['provider_id'] if model_setting[0] else 'openai','region':'default','configured':True,'test_status':model_status[0],'checked_at':'2026-12-31T00:00:00Z' if model_status[0]!='untested' else None,'providers':[{'id':'openai','label':'OpenAI','regions':[{'id':'default','label':'默认','host':'api.openai.example.invalid'}],'default_region':'default','models':['fixture-gpt']},{'id':'deepseek','label':'DeepSeek','regions':[{'id':'default','label':'默认','host':'api.deepseek.example.invalid'}],'default_region':'default','models':['fixture-deepseek']}]}
+                data['capabilities']={'mcp':{'implemented':True,'public_enabled':False,'verified':False,'status':'not_published'}}
+                return r.fulfill(json=data)
+            return r.continue_()
+        ctx.route('**/*',route)
+        page=ctx.new_page()
+        page.on('dialog',lambda d:(native.append(d.type),d.dismiss()))
+        page.on('pageerror',lambda e:errors.append(str(e)))
+        page.goto(origin+'/')
+        expect(page.locator('#workspace')).to_be_visible()
+        page.locator('#settings').click()
+        expect(page.get_by_text('账号与安全',exact=True).last).to_be_visible()
+        ck(label+' settings viewport',fit(page))
+        page.screenshot(path=str(out/f'{label}-settings-account.png'))
+        page.locator('.settings-menu-item').filter(has_text='AI 服务').click()
+        if combined:
+            expect(page.get_by_label('服务商')).to_be_visible();ck(label+' actual combined presets',page.get_by_label('服务商').locator('option').count()==5)
+        else:
+            expect(page.get_by_text('服务端管理当前供应商与密钥',exact=False)).to_be_visible();ck(label+' legacy host no invented provider/preset',page.locator('.model-form select').count()==0)
+        page.locator('.settings-menu-item').filter(has_text='播报与数据').click()
+        expect(page.get_by_text('通知保留时间',exact=True)).to_be_visible()
+        ck(label+' no email feature settings',page.locator('.settings-menu-item').count()==3 and page.get_by_text('邮件服务',exact=True).count()==0)
+        ck(label+' only selected settings panel',page.locator('.settings-panel:visible').count()==1)
+        page.screenshot(path=str(out/f'{label}-settings-data.png'))
+        page.locator('#connections').click()
+        expect(page.locator('#type-webhook')).to_have_attribute('aria-selected','true')
+        page.locator('#type-mcp').click();expect(page.locator('#type-mcp')).to_have_attribute('aria-selected','true')
+        ck(label+' MCP list isolated',page.get_by_role('button',name='管理',exact=True).count()==0)
+        page.locator('#add').click();expect(page.locator('#heading')).to_contain_text('MCP');ck(label+' no kind selector',page.locator('select[name=kind]').count()==0)
+        page.locator('[name=name]').fill('MCP测试连接')
+        tab(page,'test');expect(page.locator('#realSendSection')).not_to_be_visible()
+        sample=page.locator('[name=sample]')
+        sample.fill('{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"notify","arguments":{"text":"任务完成","event_id":"fixture"}}}')
+        expect(page.locator('#connectionDialog output')).to_contain_text('任务完成')
+        sample.fill('{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"other","arguments":{"text":"任务完成"}}}')
+        expect(page.locator('#connectionDialog output')).to_contain_text('MCP 需包含有效')
+        page.locator('#save').click();expect(page.locator('#credential')).to_be_visible()
+        ck(label+' MCP masked token and endpoint',page.locator('#credential input').get_attribute('type')=='password' and page.locator('#receiver').input_value().endswith('/mcp'))
+        before_rotation=page.locator('#credential input').input_value()
+        page.locator('#rotate').click();confirm(page,'确认更换',False)
+        ck(label+' cancelled token rotation unchanged',page.locator('#credential input').input_value()==before_rotation)
+        page.locator('#rotate').click();confirm(page,'确认更换')
+        expect(page.locator('[role=status]')).to_contain_text('请复制新凭证')
+        ck(label+' token rotation exact',page.locator('#credential input').input_value()!=before_rotation and page.locator('#credential input').get_attribute('type')=='password')
+        page.screenshot(path=str(out/f'{label}-mcp-config.png'))
+        page.locator('#close').click();expect(page.locator('#connectionDialog')).not_to_be_visible()
+        ck(label+' only two connection types',page.locator('.connection-type-tab').count()==2 and page.locator('#type-email').count()==0)
+        page.locator('#type-webhook').click()
+        page.get_by_role('button',name='管理',exact=True).click()
+        expect(page.locator('#cp-basic')).to_be_visible()
+        ck(label+' legacy address masked',page.locator('#receiver').get_attribute('type')=='password')
+        ck(label+' modal geometry baseline',modalfit(page))
+        page.locator('#close').focus();page.keyboard.press('Shift+Tab');ck(label+' dialog focus wraps backward',page.evaluate('document.activeElement.id')=='save')
+        page.keyboard.press('Tab');ck(label+' dialog focus wraps forward',page.evaluate('document.activeElement.id')=='close')
+        page.screenshot(path=str(out/f'{label}-connection-basic.png'))
+        tab(page,'processing')
+        expect(page.locator('[name=rule_set_id]')).to_have_value('__legacy__')
+        ck(label+' old compatibility checkbox absent',page.locator('[name=translate]').count()==0)
+        tab(page,'test')
+        page.locator('[name=sample]').fill('Price crossed above 2 (at 3)')
+        expect(page.locator('#connectionDialog output')).to_contain_text('价格向上突破2，当前3。')
+        ck(label+' legacy preview preserved',modalfit(page))
+        page.screenshot(path=str(out/f'{label}-legacy-preview.png'))
+        tab(page,'basic');page.locator('[name=prefix]').fill('新前缀')
+        fail_save[0]=True;page.locator('#save').click()
+        expect(page.locator('[role=status]')).to_contain_text('操作失败')
+        expect(page.locator('[name=prefix]')).to_have_value('新前缀')
+        ck(label+' failed save retains draft',page.locator('#save').is_enabled())
+        page.locator('#save').click()
+        expect(page.locator('#connectionDialog')).not_to_be_visible()
+        after=next(x for x in state(ctx,origin)['apps'] if x['id']==old['id'])
+        ck(label+' old NULL+translate persisted on unrelated edit',after['rule_set_id'] is None and after['translate']==1 and after['prefix']=='新前缀')
+        page.get_by_role('button',name='管理',exact=True).click();tab(page,'test')
+        sample=page.locator('[name=sample]');sample.fill('HTML receipt fixture')
+        expect(page.locator('#connectionDialog output')).to_contain_text('HTML receipt fixture')
+        fake_send[0]='html';page.locator('#send').click();confirm(page,'确认发送',False)
+        ck(label+' cancelled send no mock call',len(fake_posts)==0)
+        page.locator('#send').click();confirm(page,'确认发送')
+        expect(page.locator('[role=status]')).to_contain_text('接收结果待核')
+        ck(label+' HTML not accepted',len(fake_posts)==1)
+        page.locator('#send').click();expect(page.locator('[role=status]')).to_contain_text('不会重复发送')
+        ck(label+' uncertain same payload not repeated',len(fake_posts)==1)
+        sample.fill('wrong-seq fixture');fake_send[0]='bad';page.locator('#send').click();confirm(page,'确认发送')
+        expect(page.locator('[role=status]')).to_contain_text('接收结果待核')
+        ck(label+' boolean seq rejected',len(fake_posts)==2)
+        sample.fill('accepted synthetic fixture');fake_send[0]='ok';page.locator('#send').click();confirm(page,'确认发送')
+        expect(page.locator('#connectionDialog')).not_to_be_visible();expect(page.locator('[role=status]')).to_contain_text('已入队')
+        ck(label+' valid intake does not claim played',len(fake_posts)==3)
+        fake_send[0]=None
+        page.locator('#connections').click()
+        page.locator('#add').click()
+        ck(label+' no default old rule',page.locator('[name=rule_set_id]').input_value()=='')
+        ck(label+' no legacy rule option on new',page.locator('[name=rule_set_id] option[value=__legacy__]').count()==0)
+        page.locator('[name=name]').fill('新增连接夹具')
+        tab(page,'test');page.locator('[name=sample]').fill('Price crossed above 2 (at 3)')
+        page.evaluate("""() => {const original=window.fetch;window.fetch=async (...args)=>{const r=await original(...args);if(String(args[0]).includes('/web/preview')&&String(args[1]?.body).includes('OLDER_FIXTURE'))await new Promise(resolve=>setTimeout(resolve,650));return r}}""")
+        sample=page.locator('[name=sample]');sample.fill('OLDER_FIXTURE');page.wait_for_timeout(250);sample.fill('最新内容')
+        expect(page.locator('#connectionDialog output')).to_contain_text('最新内容');page.wait_for_timeout(750)
+        expect(page.locator('#connectionDialog output')).to_contain_text('最新内容')
+        ck(label+' stale preview cannot overwrite')
+        tab(page,'processing');page.locator('[name=use_ai]').check();tab(page,'test');sample.fill('日程更新')
+        expect(page.locator('#connectionDialog output')).to_contain_text('日程更新')
+        page.locator('#remote').click();confirm(page,'用 AI 预览',False)
+        ck(label+' cancel AI preview no remote',not remote_calls)
+        page.locator('#remote').click();confirm(page,'用 AI 预览')
+        expect(page.locator('#connectionDialog output')).to_contain_text('AI 改写')
+        ck(label+' explicit AI preview exactly once',len(remote_calls)==1)
+        tab(page,'processing');page.locator('[name=use_ai]').uncheck();tab(page,'test');sample.fill('Price crossed above 2 (at 3)')
+        expect(page.locator('#connectionDialog output')).to_contain_text('Price crossed above 2 (at 3)')
+        page.locator('#save').click()
+        expect(page.locator('#address')).to_be_visible()
+        expect(page.locator('#address')).to_have_attribute('open','')
+        ck(label+' new rule original persisted',any(x['name']=='新增连接夹具' and x['rule_set_id']=='' and x['translate']==0 for x in state(ctx,origin)['apps']))
+        ck(label+' new masked address',page.locator('#receiver').get_attribute('type')=='password')
+        page.locator('#close').click();expect(page.locator('#connectionDialog')).not_to_be_visible()
+        page.locator('#add').click();page.locator('[name=name]').fill('草稿')
+        tab(page,'processing');page.locator('#ct-processing').focus();page.keyboard.press('ArrowRight')
+        expect(page.locator('#cp-test')).to_be_visible()
+        ck(label+' arrow tab navigation',page.evaluate("document.activeElement.id")=='ct-test')
+        page.keyboard.press('Escape');confirm(page,'放弃修改',False)
+        expect(page.locator('#connectionDialog')).to_be_visible()
+        page.locator('#close').click();confirm(page,'放弃修改')
+        expect(page.locator('#connectionDialog')).not_to_be_visible()
+        page.locator('#rules').click()
+        expect(page.locator('.rule-set-list')).to_be_visible()
+        ck(label+' rules viewport',fit(page))
+        page.screenshot(path=str(out/f'{label}-rules-list.png'))
+        page.locator('.rule-set-button').filter(has_text='行情结构').click()
+        if dimensions['width']<=680:page.locator('.rule-item-button').first.click()
+        expect(page.locator('.rule-row')).to_be_visible()
+        ck(label+' one rule form only',page.locator('.rule-row:visible').count()==1)
+        rule_test(page,'PRICE exited channel [-2.5, 3] (at 4)','价格离开-2.5至3区间，当前4。')
+        page.screenshot(path=str(out/f'{label}-rules-editor.png'))
+        if page.locator('.rule-set-meta').count() and not page.locator('.rule-set-meta').evaluate('(e)=>e.open'):
+            page.locator('.rule-set-meta summary').click()
+        page.get_by_label('启用整套规则').uncheck();save_rule(page)
+        expect(page.locator('[role=status]')).to_contain_text('已保存')
+        ck(label+' rules save revision',next(x for x in state(ctx,origin)['rules'] if x['id']=='market-v1')['revision']==2)
+        page.locator('.rule-set-button').filter(has_text='行情结构').click()
+        if dimensions['width']<=680:page.locator('.rule-item-button').first.click()
+        rule_test(page,'Price crossed above 2 (at 3)','未匹配 · 原文')
+        if page.locator('.rule-set-meta').count() and not page.locator('.rule-set-meta').evaluate('(e)=>e.open'):
+            page.locator('.rule-set-meta summary').click()
+        page.get_by_label('启用整套规则').check();save_rule(page)
+        expect(page.locator('[role=status]')).to_contain_text('已保存')
+        page.get_by_role('button',name='＋ 新建规则集').click()
+        page.get_by_label('规则集名称').fill('测试规则')
+        page.get_by_label('规则名称').fill('监控')
+        page.get_by_label('匹配模板').fill('Monitor {service:word} is down')
+        page.get_by_label('中文输出模板').fill('监控{service}不可用。')
+        rule_test(page,'Monitor CACHE is down','监控CACHE不可用。')
+        # Mobile shows sidebar via back, desktop always visible.
+        if dimensions['width']<=680:page.locator('.rule-mobile-back').click()
+        page.get_by_role('button',name='＋ 手动新增').click()
+        page.get_by_label('规则名称').fill('第二条')
+        page.get_by_label('匹配模板').fill('Monitor {service:word} is down')
+        page.get_by_label('中文输出模板').fill('监控{service}已恢复。')
+        rule_test(page,'Monitor CACHE is down','冲突 · 原文')
+        page.get_by_role('checkbox',name='启用规则',exact=True).uncheck()
+        rule_test(page,'Monitor CACHE is down','监控CACHE不可用。')
+        page.get_by_role('button',name='创建规则集').click()
+        expect(page.locator('[role=status]')).to_contain_text('已创建')
+        created=next(x for x in state(ctx,origin)['rules'] if x['name']=='测试规则')
+        ck(label+' whole ruleset draft saved',len(created['rules'])==2 and created['rules'][0]['name']=='监控' and not created['rules'][1]['enabled'])
+        page.locator('.rule-set-button').filter(has_text='测试规则').click()
+        if dimensions['width']<=680:page.locator('.rule-item-button').first.click()
+        page.get_by_label('中文输出模板').fill('监控{service}故障。')
+        other={k:created[k] for k in ('id','revision','name','enabled','rules')}
+        second=ctx.request.post(origin+'/web/rules',data={**other,'enabled':False},headers={'Origin':origin})
+        assert second.status==200
+        save_rule(page);expect(page.locator('[role=status]')).to_contain_text('已在其他页面更新')
+        ck(label+' stale rule revision rejected',next(x for x in state(ctx,origin)['rules'] if x['id']==created['id'])['revision']==2)
+        # Provider contract fixture: user input stays local; API request payload is checked.
+        modern[0]=True;page.locator('#settings').click();confirm(page,'放弃修改')
+        page.locator('.settings-menu-item').filter(has_text='AI 服务').click()
+        page.get_by_label('服务商').select_option('deepseek')
+        expect(page.locator('.model-endpoint')).to_contain_text('api.deepseek.example.invalid')
+        page.get_by_label('模型名称').fill('fixture-deepseek')
+        page.get_by_label('API Key').fill('fixture-key-not-real')
+        expect(page.get_by_role('button',name='测试已保存连接')).to_be_disabled()
+        ck(label+' key input masked',page.get_by_label('API Key').get_attribute('type')=='password')
+        page.screenshot(path=str(out/f'{label}-provider-draft.png'))
+        page.get_by_role('button',name='保存配置').click()
+        expect(page.locator('[role=status]')).to_contain_text('模型已保存')
+        ck(label+' provider exact synthetic config',model_setting[0]['provider_id']=='deepseek' and model_setting[0]['region']=='default' and model_setting[0]['model']=='fixture-deepseek')
+        expect(page.get_by_label('API Key')).to_have_value('')
+        page.get_by_role('button',name='测试已保存连接').click();confirm(page,'确认测试',False)
+        ck(label+' test cancel untouched',not any(x[0]=='/web/model-test' for x in writes))
+        page.get_by_role('button',name='测试已保存连接').click();confirm(page,'确认测试')
+        expect(page.locator('[role=status]')).to_contain_text('未通过')
+        expect(page.locator('.model-status')).to_contain_text('连接测试失败')
+        ck(label+' test not called during save',sum(x[0]=='/web/model-test' for x in writes)==1)
+        ck(label+' all pages fit',fit(page))
+        ck(label+' zero external requests/JS errors/dialogs',not outside and not errors and not native)
+        ck(label+' no actual notifications',state(ctx,origin)['messages']==initial_history)
+        page.locator('#connections').click();page.locator('#type-webhook').click();page.get_by_role('button',name='管理',exact=True).first.click()
+        tab(page,'test');sample=page.locator('[name=sample]');sample.fill('会话取消测试')
+        expect(page.locator('#connectionDialog output')).to_contain_text('会话取消测试')
+        page.locator('#send').click();expect(page.locator('#confirmDialog')).to_be_visible()
+        expired[0]=True
+        page.evaluate("const sample=document.querySelector('[name=sample]');sample.value='expired-fixture';sample.dispatchEvent(new Event('input',{bubbles:true}))")
+        expect(page.locator('#login')).to_be_visible()
+        expect(page.locator('#confirmDialog')).not_to_be_visible()
+        expect(page.locator('#connectionDialog')).not_to_be_visible()
+        ck(label+' expired session triggers zero new sends',len(fake_posts)==3)
+        print(label,'PASS',flush=True)
+    finally:
+        ctx.close();proc.terminate();proc.wait(timeout=5)
+        if db_temp:db_temp.cleanup()
+with sync_playwright() as p:
+    browser=p.chromium.launch(executable_path=os.getenv('NV_CHROMIUM_PATH') or None,headless=True,args=['--disable-background-networking','--no-proxy-server'])
+    try:
+        for label,dimensions in [('desktop',{'width':1440,'height':900}),('laptop',{'width':1280,'height':720}),('mobile',{'width':390,'height':844}),('small',{'width':320,'height':568})]:run(browser,label,dimensions)
+    finally:browser.close()
+(out/'ui-compact-results.json').write_text(json.dumps(results,ensure_ascii=False,indent=2)+'\n')
+print('PASS',len(results),'checks')

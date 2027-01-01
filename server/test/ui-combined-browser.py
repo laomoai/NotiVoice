@@ -1,0 +1,148 @@
+"""Actual combined UI/backend fixture on four viewports; every model probe injected locally."""
+import json,os,socket,subprocess,sys,tempfile
+from pathlib import Path
+from urllib.parse import urlsplit
+from playwright.sync_api import sync_playwright,expect
+here=Path(__file__).resolve().parent
+out=Path(sys.argv[1]).resolve();out.mkdir(parents=True,exist_ok=True)
+checks=[]
+def ck(label,ok=True):
+    assert ok,label
+    checks.append(label)
+def confirm(page,label,yes=True):
+    expect(page.locator('#confirmDialog')).to_be_visible()
+    expect(page.locator('#confirmYes')).to_have_text(label)
+    if yes:page.locator('#confirmYes').click()
+    else:page.keyboard.press('Escape')
+    expect(page.locator('#confirmDialog')).not_to_be_visible()
+def tab(page,name):page.locator('#ct-'+name).click();expect(page.locator('#cp-'+name)).to_be_visible()
+def snapshot(ctx,origin):return ctx.request.get(origin+'/web/state').json()
+def run(browser,label,view,fixture):
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+    origin=f'http://127.0.0.1:{port}'
+    with tempfile.TemporaryDirectory(dir=out) as d:
+        proc=subprocess.Popen(['node',str(here/'ui-combined-fixture.mjs'),str(port),str(Path(d)/'fixture.sqlite')],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
+        assert proc.stdout.readline().strip()=='ready'
+        ctx=browser.new_context(viewport=view,service_workers='block')
+        try:
+            assert ctx.request.post(origin+'/web/login',data={'email':'owner@example.invalid','password':'synthetic-password-fixture-only'},headers={'Origin':origin}).status==200
+            initial=snapshot(ctx,origin)
+            ck(label+' old history retained without email controls',len(initial['messages'])==1 and initial['messages'][0]['content']=='历史原始通知' and all(a['kind']!='email' for a in initial['apps']))
+            before=initial['apps'][0];ck(label+' old exact rule identity',before['rule_set_id'] is None and before['translate']==1 and before['use_ai']==1)
+            events=[];outside=[];errors=[];native=[]
+            def route(r):
+                path=urlsplit(r.request.url).path
+                if urlsplit(r.request.url).netloc!=urlsplit(origin).netloc:
+                    outside.append(path);return r.abort()
+                assert not path.startswith('/h/') and path!='/mcp', 'no actual notification or MCP requests'
+                if r.request.method=='POST' and path in ('/web/model','/web/model-test','/web/apps','/web/rules','/web/revoke'):
+                    data=r.request.post_data_json
+                    events.append((path,{k:v if k!='key' else 'fixture-present' for k,v in data.items()}))
+                return r.continue_()
+            ctx.route('**/*',route)
+            page=ctx.new_page()
+            page.on('pageerror',lambda e:errors.append(str(e)))
+            page.on('dialog',lambda d:(native.append(d.type),d.dismiss()))
+            page.goto(origin+'/');expect(page.locator('#workspace')).to_be_visible()
+            expect(page.get_by_text('历史原始通知',exact=True)).to_be_visible()
+            ck(label+' inbox history shown',page.get_by_text('邮件待处理',exact=False).count()==0)
+            page.locator('#connections').click();expect(page.locator('.connection-type-tab')).to_have_count(2)
+            ck(label+' two type tabs only',page.locator('.connection-type-tab').count()==2)
+            page.locator('#type-mcp').click();expect(page.get_by_text('已发布 · 公网尚未验收',exact=True)).to_be_visible()
+            page.screenshot(path=str(out/f'{label}-mcp-list.png'))
+            page.locator('#type-webhook').click();page.get_by_role('button',name='管理',exact=True).click()
+            tab(page,'processing')
+            expect(page.locator('[name=rule_set_id]')).to_have_value('__legacy__')
+            page.screenshot(path=str(out/f'{label}-legacy-processing.png'))
+            tab(page,'test');page.locator('[name=sample]').fill('Price crossed above 2 (at 3)')
+            expect(page.locator('#connectionDialog output')).to_contain_text('价格向上突破2，当前3。')
+            tab(page,'basic');page.locator('[name=prefix]').fill('现有连接新前缀');page.locator('#save').click()
+            expect(page.locator('#connectionDialog')).not_to_be_visible()
+            app=next(x for x in snapshot(ctx,origin)['apps'] if x['id']==before['id'])
+            ck(label+' current backend preserves old NULL and translate',app['rule_set_id'] is None and app['translate']==1 and app['use_ai']==1)
+            page.locator('#add').click();page.locator('[name=name]').fill('新建通知夹具')
+            tab(page,'processing');expect(page.locator('[name=rule_set_id]')).to_have_value('')
+            ck(label+' no legacy on new form',page.locator('[name=rule_set_id] option[value=__legacy__]').count()==0)
+            tab(page,'test');page.locator('[name=sample]').fill('Price crossed above 2 (at 3)')
+            expect(page.locator('#connectionDialog output')).to_contain_text('Price crossed above 2 (at 3)')
+            page.locator('#save').click();expect(page.locator('#address')).to_be_visible()
+            ck(label+' backend and frontend agree new original',any(x['name']=='新建通知夹具' and x['rule_set_id']=='' and x['translate']==0 for x in snapshot(ctx,origin)['apps']))
+            page.locator('#close').click()
+            page.locator('#settings').click();expect(page.locator('.settings-menu-item')).to_have_count(3);ck(label+' only three settings sections',page.locator('.settings-menu-item').count()==3)
+            page.locator('.settings-menu-item').filter(has_text='AI 服务').click()
+            expect(page.get_by_label('服务商')).to_have_value('openai')
+            actual=page.get_by_label('服务商').locator('option').all_text_contents()
+            ck(label+' all real server provider presets',page.get_by_label('服务商').locator('option').evaluate_all('(els)=>els.map(e=>e.value)')==['openai','deepseek','gemini','qwen','kimi'])
+            expect(page.locator('.model-status')).to_contain_text('尚未验证')
+            page.get_by_label('服务商').select_option('deepseek')
+            expect(page.locator('.model-endpoint')).to_contain_text('api.deepseek.com')
+            ck(label+' model hints from real server',set(page.locator('#model-presets option').evaluate_all("(els)=>els.map(e=>e.value)"))=={'deepseek-flash','deepseek-v4-pro'})
+            page.get_by_label('模型名称').fill('deepseek-flash');page.get_by_label('API Key').fill('fixture-only-key-deepseek')
+            expect(page.get_by_role('button',name='测试已保存连接')).to_be_disabled()
+            page.get_by_role('button',name='保存配置').click();expect(page.locator('[role=status]')).to_contain_text('模型已保存')
+            after=snapshot(ctx,origin)
+            ck(label+' provider actual save untested',after['modelSettings']['provider_id']=='deepseek' and after['modelSettings']['test_status']=='untested' and after['ai']['model']=='deepseek-flash')
+            ck(label+' host change removes previous per-source consent',next(x for x in after['apps'] if x['id']==before['id'])['use_ai']==0)
+            ck(label+' state no key disclosure','fixture-only-key-deepseek' not in json.dumps(after))
+            ck(label+' no probe on save',not any(e[0]=='/web/model-test' for e in events))
+            page.evaluate('window.scrollTo(0,0)')
+            if view['height']>=844:ck(label+' AI all actions first viewport',page.locator('.model-actions').evaluate('(e)=>e.getBoundingClientRect().bottom<=innerHeight'))
+            ck(label+' model feedback inline no overlay',page.locator('[role=status]').evaluate('(e)=>getComputedStyle(e).position')=='static')
+            page.screenshot(path=str(out/f'{label}-deepseek-configured.png'))
+            page.get_by_role('button',name='测试已保存连接').click();confirm(page,'确认测试',False)
+            ck(label+' probe cancel no request',not any(e[0]=='/web/model-test' for e in events))
+            page.get_by_role('button',name='测试已保存连接').click();confirm(page,'确认测试')
+            expect(page.locator('.model-status')).to_contain_text('连接测试通过')
+            ck(label+' real API mock probe status durable',snapshot(ctx,origin)['modelSettings']['test_status']=='passed')
+            page.get_by_label('模型名称').fill('deepseek-v4-pro');page.get_by_label('API Key').fill('fixture-only-key-deepseek-2')
+            page.get_by_role('button',name='保存配置').click();expect(page.locator('.model-status')).to_contain_text('尚未验证')
+            page.get_by_role('button',name='测试已保存连接').click();confirm(page,'确认测试')
+            expect(page.locator('.model-status')).to_contain_text('连接测试失败')
+            ck(label+' real API mock rejected probe status durable',snapshot(ctx,origin)['modelSettings']['test_status']=='failed')
+            page.screenshot(path=str(out/f'{label}-deepseek-test-failed.png'))
+            page.get_by_label('服务商').select_option('qwen')
+            expect(page.get_by_label('服务区域')).to_be_visible();page.get_by_label('服务区域').select_option('intl')
+            expect(page.locator('.model-endpoint')).to_contain_text('dashscope-intl.aliyuncs.com')
+            expect(page.get_by_label('API Key')).to_have_value('')
+            page.get_by_label('服务商').select_option('kimi');expect(page.get_by_label('服务区域')).to_be_visible()
+            page.get_by_label('服务区域').select_option('cn');expect(page.locator('.model-endpoint')).to_contain_text('api.moonshot.cn')
+            page.get_by_label('服务商').select_option('gemini')
+            expect(page.locator('.model-endpoint')).to_contain_text('generativelanguage.googleapis.com')
+            ck(label+' five real provider routes and controlled region UI',page.get_by_label('服务商').locator('option').count()==5)
+            page.get_by_label('服务商').select_option('deepseek');page.get_by_label('模型名称').fill('deepseek-v4-pro')
+            page.get_by_role('button',name='移除密钥').click();confirm(page,'确认移除',False)
+            ck(label+' model remove canceled',snapshot(ctx,origin)['modelSettings']['configured'] is True)
+            page.get_by_role('button',name='移除密钥').click();confirm(page,'确认移除')
+            expect(page.locator('.model-status')).to_contain_text('未配置')
+            ck(label+' remove stored key actual',snapshot(ctx,origin)['modelSettings']['configured'] is False)
+            page.locator('#brief').click();expect(page.get_by_role('button',name='查看本地摘要')).to_be_visible()
+            page.get_by_role('button',name='查看本地摘要').click()
+            expect(page.locator('.brief .preview')).to_contain_text('本地摘要')
+            page.locator('#devices').click();expect(page.get_by_text('合成 Mac 设备',exact=True)).to_be_visible()
+            page.get_by_role('button',name='撤销授权').click();confirm(page,'确认撤销',False)
+            ck(label+' device cancel unchanged',len(snapshot(ctx,origin)['devices'])==1)
+            page.get_by_role('button',name='撤销授权').click();confirm(page,'确认撤销')
+            expect(page.get_by_text('暂无已连接的 Mac',exact=True)).to_be_visible()
+            ck(label+' actual isolated device revoke',snapshot(ctx,origin)['devices']==[] and sum(e[0]=='/web/revoke' for e in events)==1)
+            page.locator('#rules').click();expect(page.locator('.rule-set-list')).to_be_visible()
+            page.locator('.rule-set-button').filter(has_text='行情结构').click()
+            if view['width']<=680:page.locator('.rule-item-button').first.click()
+            expect(page.locator('.rule-row')).to_be_visible()
+            ck(label+' one editable rule form',page.locator('.rule-row:visible').count()==1)
+            page.locator('.rule-preview summary').click();page.locator('.rule-preview textarea').fill('PRICE exited channel [-2.5, 3] (at 4)')
+            page.get_by_role('button',name='测试这套规则').click();expect(page.locator('.rule-preview output')).to_contain_text('价格离开-2.5至3区间，当前4。')
+            page.screenshot(path=str(out/f'{label}-combined-rules.png'))
+            ck(label+' actual history unchanged',snapshot(ctx,origin)['messages']==initial['messages'])
+            ck(label+' no external/JS/native dialog',not outside and not errors and not native)
+            ck(label+' fit viewport',page.evaluate('document.documentElement.scrollWidth<=innerWidth'))
+            print(label,'PASS',flush=True)
+        finally:
+            ctx.close();proc.terminate();proc.wait(timeout=5)
+with sync_playwright() as p:
+    browser=p.chromium.launch(executable_path=os.getenv('NV_CHROMIUM_PATH') or None,headless=True,args=['--disable-background-networking','--no-proxy-server'])
+    try:
+        for label,view in [('desktop',{'width':1440,'height':900}),('laptop',{'width':1280,'height':720}),('mobile',{'width':390,'height':844}),('small',{'width':320,'height':568})]:run(browser,label,view,None)
+    finally:browser.close()
+(out/'combined-browser-results.json').write_text(json.dumps(checks,ensure_ascii=False,indent=2)+'\n')
+print('PASS',len(checks),'actual combined UI/server fixture checks')

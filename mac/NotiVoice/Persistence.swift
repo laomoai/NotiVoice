@@ -278,10 +278,10 @@ final class Persistence {
     // MARK: - 回执 Outbox
     /// 与 storePage 同事务创建 received 回执（T03：提交后本地任务与 Outbox 一同落盘，崩溃可恢复）
     @discardableResult
-    func storePageAndAcks(_ messages: [IncomingMessage], newCursor: Int, acks: [(messageId: String, status: String, eventId: String)], deviceId: String) throws -> Int {
+    func storePageAndAcks(_ messages: [IncomingMessage], newCursor: Int, acks: [(messageId: String, status: String, eventId: String)], deviceId: String, silent: Bool = false, skipped: Set<String> = []) throws -> Int {
         var inserted = 0
         try transaction { _ in
-            inserted = try storePageBody(messages, newCursor: newCursor)
+            inserted = try storePageBody(messages, newCursor: newCursor,silent:silent,skipped:skipped)
             let stmt = try prepareChecked("INSERT INTO ack_outbox(event_id,message_id,device_id,status) VALUES(?,?,?,?) ON CONFLICT(event_id) DO NOTHING;")
             defer { sqlite3_finalize(stmt) }
             for r in acks {
@@ -313,7 +313,7 @@ final class Persistence {
     }
 
     // storePage 的纯事务体（供 storePage / storePageAndAcks 复用）
-    private func storePageBody(_ messages: [IncomingMessage], newCursor: Int) throws -> Int {
+    private func storePageBody(_ messages: [IncomingMessage], newCursor: Int, silent: Bool = false, skipped: Set<String> = []) throws -> Int {
         var inserted = 0
         for m in messages {
             let u = try prepareChecked("INSERT INTO messages(message_id,seq,title,content,priority,voice_slot,created_at,received_at) VALUES(?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(message_id) DO NOTHING;")
@@ -321,20 +321,47 @@ final class Persistence {
             try bind(u, 1, .text(m.id))
             try bind(u, 2, .int(Int64(m.seq)))
             try bind(u, 3, .text(m.title))
-            try bind(u, 4, .text(m.content))
+            try bind(u, 4, .text(m.text.isEmpty ? m.content : m.text))
             try bind(u, 5, .text(m.priority))
             try bind(u, 6, .int(Int64(m.voiceSlot)))
             try bind(u, 7, .text(m.createdAt))
             try stepDoneChecked(u)
             // ON CONFLICT DO NOTHING 的重复写入也返回 SQLITE_DONE，必须以 sqlite3_changes 判定“真正新增”。
-            if sqlite3_changes(db) > 0 { inserted += 1 }
-            let j = try prepareChecked("INSERT INTO playback_jobs(message_id,state) VALUES(?,'queued') ON CONFLICT(message_id) DO NOTHING;")
+            guard sqlite3_changes(db)>0 else {continue}
+            inserted += 1
+            let muted=silent || skipped.contains(m.id)
+            let j = try prepareChecked("INSERT INTO playback_jobs(message_id,state) VALUES(?,?) ON CONFLICT(message_id) DO NOTHING;")
             defer { sqlite3_finalize(j) }
-            try bind(j, 1, .text(m.id))
+            try bind(j,1,.text(m.id))
+            try bind(j,2,.text(muted ? "silent":"queued"))
             try stepDoneChecked(j)
+            if muted {try insertSilentHistoryNow(messageID:m.id)}
         }
         try setCursorNow(newCursor)
         return inserted
+    }
+
+    // Silent is terminal for automatic playback, without a fake played ACK.
+    private func insertSilentHistoryNow(messageID:String) throws {
+        let stmt=try prepareChecked("INSERT INTO playback_history(id,message_id,action,engine,result,text,occurred_at) SELECT 'silent:'||message_id,message_id,'auto','none','已静音 · 未播报',COALESCE(NULLIF(content,''),title),julianday('now')*86400.0-210866760000.0 FROM messages WHERE message_id=? ON CONFLICT(id) DO NOTHING;")
+        defer {sqlite3_finalize(stmt)}
+        try bind(stmt,1,.text(messageID));try stepDoneChecked(stmt)
+    }
+
+    func silenceQueued() throws {
+        try transaction { _ in
+            try execNow("INSERT INTO playback_history(id,message_id,action,engine,result,text,occurred_at) SELECT 'silent:'||m.message_id,m.message_id,'auto','none','已静音 · 未播报',COALESCE(NULLIF(m.content,''),m.title),julianday('now')*86400.0-210866760000.0 FROM messages m JOIN playback_jobs j ON m.message_id=j.message_id WHERE j.state IN ('queued','retry_wait') ON CONFLICT(id) DO NOTHING;")
+            try execNow("UPDATE playback_jobs SET state='silent',next_retry_at=NULL,started_at=NULL WHERE state IN ('queued','retry_wait');")
+        }
+    }
+
+    func markSilent(_ messageID:String) throws {
+        try transaction { _ in
+            let stmt=try prepareChecked("UPDATE playback_jobs SET state='silent',next_retry_at=NULL,started_at=NULL WHERE message_id=? AND state='playing';")
+            defer {sqlite3_finalize(stmt)}
+            try bind(stmt,1,.text(messageID));try stepDoneChecked(stmt)
+            if sqlite3_changes(db)>0 {try insertSilentHistoryNow(messageID:messageID)}
+        }
     }
 
     // MARK: - 任务状态机
@@ -564,7 +591,7 @@ final class Persistence {
 
     func recentHistory(limit: Int = 500) throws -> [[String: Any]] {
         try queue.sync {
-            let stmt = try prepareChecked("SELECT id,message_id,action,engine,result,text,occurred_at FROM playback_history ORDER BY occurred_at DESC LIMIT ?;")
+            let stmt = try prepareChecked("SELECT id,message_id,action,engine,result,text,occurred_at,(SELECT voice_slot FROM messages WHERE messages.message_id=playback_history.message_id) FROM playback_history ORDER BY occurred_at DESC LIMIT ?;")
             defer { sqlite3_finalize(stmt) }
             try bind(stmt, 1, .int(Int64(limit)))
             var out: [[String: Any]] = []
@@ -581,7 +608,7 @@ final class Persistence {
                     "engine": String(cString: c3),
                     "result": String(cString: c4),
                     "text": String(cString: c5),
-                    "occurredAt": sqlite3_column_double(stmt, 6)
+                    "occurredAt": sqlite3_column_double(stmt, 6), "slot": max(1,Int(sqlite3_column_int(stmt,7)))
                 ])
             }
             return out

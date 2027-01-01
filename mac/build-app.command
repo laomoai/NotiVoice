@@ -5,18 +5,78 @@ if ! command -v swift >/dev/null 2>&1; then
   echo "未找到 Swift。请先安装 Xcode 或 Xcode Command Line Tools：xcode-select --install"
   read -r -p "按回车退出...";exit 1
 fi
-# 常规构建失败时（如受限/嵌套沙箱环境禁用 SwiftPM 清单沙箱）自动降级重试
+# 常规构建失败时（如受限/嵌套沙箱环境禁用 SwiftPM 清单沙箱，或 CLT 与 SDK 小版本差异）自动降级重试
 if ! swift build -c release >/tmp/notivoice-build.log 2>&1; then
   echo "常规构建失败，重试：禁用 SwiftPM 清单沙箱"
-  cat /tmp/notivoice-build.log
-  swift build -c release --disable-sandbox
+  if ! swift build -c release --disable-sandbox >/tmp/notivoice-build.log 2>&1; then
+    echo "SwiftPM 受 CLT/SDK 小版本差异影响，启用 VFS 兼容层直接编译 Release 二进制..."
+    python3 - << 'PYEOF'
+import json, os
+sdk_real = "/Library/Developer/CommandLineTools/SDKs/MacOSX26.2.sdk"
+if not os.path.exists(sdk_real):
+    sdk_real = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+tmp_dir = "/tmp/nv_build_vfs"
+os.makedirs(tmp_dir, exist_ok=True)
+empty_map = os.path.join(tmp_dir, "empty.modulemap")
+with open(empty_map, "w") as f:
+    f.write("// empty\n")
+roots = [{
+    "name": "/Library/Developer/CommandLineTools/usr/include/swift",
+    "type": "directory",
+    "contents": [{"name": "bridging.modulemap", "type": "file", "external-contents": empty_map}]
+}]
+old_str = "Apple Swift version 6.2 effective-5.10 (swiftlang-6.2.3.3.2 clang-1700.6.3.2)"
+new_str = "Apple Swift version 6.2.4 effective-5.10 (swiftlang-6.2.4.1.4 clang-1700.6.4.2)"
+patched_dir = os.path.join(tmp_dir, "patched")
+for sdk_path in [sdk_real, "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"]:
+    for root, _, files in os.walk(sdk_real):
+        for file in files:
+            if file.endswith(".swiftinterface"):
+                full_path = os.path.join(root, file)
+                try:
+                    with open(full_path, "r", encoding="utf-8") as f: content = f.read()
+                except Exception: continue
+                if "swiftlang-6.2" in content:
+                    rel = os.path.relpath(full_path, sdk_real)
+                    patched_file = os.path.join(patched_dir, rel)
+                    if not os.path.exists(patched_file):
+                        os.makedirs(os.path.dirname(patched_file), exist_ok=True)
+                        with open(patched_file, "w", encoding="utf-8") as f:
+                            f.write(content.replace(old_str, new_str))
+                    virtual_path = os.path.join(sdk_path, rel)
+                    roots.append({
+                        "name": os.path.dirname(virtual_path),
+                        "type": "directory",
+                        "contents": [{"name": file, "type": "file", "external-contents": patched_file}]
+                    })
+with open(os.path.join(tmp_dir, "vfs.yaml"), "w") as f:
+    json.dump({"version": 0, "case-sensitive": "false", "roots": roots}, f)
+PYEOF
+    mkdir -p .build/release
+    swiftc \
+      -vfsoverlay /tmp/nv_build_vfs/vfs.yaml \
+      -Xcc -ivfsoverlay -Xcc /tmp/nv_build_vfs/vfs.yaml \
+      -module-name NotiVoice \
+      -target arm64-apple-macosx13.0 \
+      -whole-module-optimization \
+      -O \
+      -DSWIFT_PACKAGE \
+      -DSWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE \
+      -module-cache-path /tmp/nv_build_vfs/ModuleCache \
+      -swift-version 5 \
+      -sdk /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk \
+      NotiVoice/*.swift \
+      -lsqlite3 \
+      -o .build/release/NotiVoice
+  fi
 fi
-APP="$PWD/dist/NotiVoice.app"
+BUNDLE_ID="cn.lemoai.notivoice.next"
+DISPLAY_NAME="NotiVoice Next"
+APP="$PWD/dist/NotiVoice Next.app"
 REPO="$PWD/.."
-# 版本号唯一来源：仓库根目录 VERSION 文件；升级只改那一处，关于页 / Finder 都从 Info.plist 读
-if [ ! -f "$REPO/VERSION" ]; then echo "缺少 $REPO/VERSION（全仓唯一版本源）"; exit 1; fi
-APP_VERSION="$(tr -d '[:space:]' < "$REPO/VERSION")"
-if ! printf '%s' "$APP_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then echo "VERSION 格式不合法：${APP_VERSION}（应为 x.y.z）"; exit 1; fi
+FULL_VERSION="$(tr -d '[:space:]' < "$PWD/NEXT_VERSION")"
+if ! printf '%s' "$FULL_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'; then echo "NEXT_VERSION 格式不合法"; exit 1; fi
+APP_VERSION="${FULL_VERSION%%-*}"
 # 显示时区唯一来源：根目录 TIMEZONE（跳过 # 注释与空行），与 Worker 页面共用同一份配置
 if [ ! -f "$REPO/TIMEZONE" ]; then echo "缺少 $REPO/TIMEZONE（全仓唯一显示时区源）"; exit 1; fi
 DISPLAY_TZ="$(awk '!/^[[:space:]]*(#|$)/ {gsub(/[[:space:]]/, ""); print; exit}' "$REPO/TIMEZONE")"
@@ -26,11 +86,14 @@ GIT_COMMIT="$(git -C "$REPO" rev-parse --short=7 HEAD 2>/dev/null || echo unknow
 BUILD_TIME="$(date '+%Y-%m-%d %H:%M:%S %z')"
 if [ -n "$(git -C "$REPO" status --porcelain 2>/dev/null)" ]; then GIT_DIRTY=yes; else GIT_DIRTY=no; fi
 # 默认安装/正式版图标（蓝色）；--local 用本地开发版（紫色 + LOCAL 角标）；--no-open 只打包不启动
-VARIANT=release
+VARIANT=local
 NO_OPEN=0
 for arg in "$@"; do
-  if [ "$arg" = "--local" ]; then VARIANT=local; fi
-  if [ "$arg" = "--no-open" ]; then NO_OPEN=1; fi
+  case "$arg" in
+    --next|--local) ;;
+    --no-open) NO_OPEN=1 ;;
+    *) echo "未知选项 $arg"; exit 1 ;;
+  esac
 done
 ICON="$PWD/../assets/logo/NotiVoice-${VARIANT}.icns"
 # 图标是发布包的一部分：缺文件直接失败，禁止静默退化为 Finder 的默认白方块
@@ -52,10 +115,16 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
+<key>CFBundleURLTypes</key><array><dict>
+<key>CFBundleURLName</key><string>${BUNDLE_ID}.connect</string>
+<key>CFBundleTypeRole</key><string>Viewer</string>
+<key>CFBundleURLSchemes</key><array><string>notivoice</string></array>
+</dict></array>
+<key>NVVersion</key><string>${FULL_VERSION}</string>
 <key>CFBundleExecutable</key><string>NotiVoice</string>
-<key>CFBundleIdentifier</key><string>cn.lemoai.notivoice</string>
+<key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
 <key>CFBundleName</key><string>NotiVoice</string>
-<key>CFBundleDisplayName</key><string>Noti Voice</string>
+<key>CFBundleDisplayName</key><string>${DISPLAY_NAME}</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>${APP_VERSION}</string>
@@ -67,13 +136,16 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>NVDisplayTimezone</key><string>${DISPLAY_TZ}</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
-<key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><false/></dict>
+<key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><false/><key>NSAllowsLocalNetworking</key><true/></dict>
+<key>NSFocusStatusUsageDescription</key><string>允许 NotiVoice 在专注模式期间静默接收消息。</string>
+<key>NSAppleEventsUsageDescription</key><string>Noti Voice 需要控制播放器或浏览器以在语音播报期间暂停其他媒体声音，并在播报结束后自动恢复。</string>
+<key>NSAudioCaptureUsageDescription</key><string>Noti Voice 需要在语音播报期间临时静音其他正在播放的应用程序声音，并在播报结束后恢复。</string>
 </dict></plist>
 PLIST
 chmod +x "$APP/Contents/MacOS/NotiVoice"
 # 干净重建会换 inode，Finder/IconServices 可能仍显示旧缓存（白色默认方块）；主动重新注册
 LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-if [ -x "$LSREG" ]; then "$LSREG" -force -R -f "$APP" >/dev/null 2>&1 || true; fi
-echo "构建完成：${APP}（图标已注册刷新）"
-echo "版本 V${APP_VERSION} · build ${BUILD_NUMBER} · 标识 ${GIT_COMMIT} · ${VARIANT} · ${BUILD_TIME} · 时区 ${DISPLAY_TZ} · dirty=${GIT_DIRTY}"
+if [ "$NO_OPEN" -eq 0 ] && [ -x "$LSREG" ]; then "$LSREG" -force -R -f "$APP" >/dev/null 2>&1 || true; fi
+echo "构建完成：${APP}"
+echo "版本 V${FULL_VERSION} · build ${BUILD_NUMBER} · 标识 ${GIT_COMMIT} · ${VARIANT} · ${BUILD_TIME} · 时区 ${DISPLAY_TZ} · dirty=${GIT_DIRTY}"
 if [ "$NO_OPEN" -eq 0 ]; then open "$APP"; fi

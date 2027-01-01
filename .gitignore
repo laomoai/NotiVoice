@@ -23,3 +23,16 @@ cloudflare/.dev.vars
 
 # WorkBuddy 工具内部状态（非项目源码，勿提交）
 .workbuddy/
+
+# V2 self-hosted secrets and state
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+server/backups/
+server/data/
+*.log
+__pycache__/
